@@ -50,6 +50,7 @@ DB_FILE = "/var/lib/aircraft-display/aircraft_sightings.db"
 # Keep aircraft.json beside this script (for example, /root/aircraft.json).
 AIRCRAFT_REGISTRY_FILE = "/var/lib/aircraft-display/aircraft.json"
 AIRCRAFT_REGISTRY = {}
+TYPECODE_LOOKUP = {}
 
 AIRCRAFT_TYPES = {
     "F15": "F-15",
@@ -76,32 +77,53 @@ MAX_RETRY_SECONDS = 120
 OBSERVATION_LOG_INTERVAL = 30  # seconds per aircraft and API source
 
 def load_aircraft_registry(path=AIRCRAFT_REGISTRY_FILE):
-    """Load the JSON-array aircraft registry."""
+    """Load the large one-record-per-line aircraft registry once at startup."""
     registry = {}
-
+    type_lookup = {}
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            records = json.load(f)
+        with open(path, "r", encoding="utf-8") as registry_file:
+            for line_number, line in enumerate(registry_file, 1):
+                line = line.strip().rstrip(",").strip()
+                # Allow JSON-array wrappers as well as newline-delimited objects.
+                if not line or line in ("[", "]", "[]"):
+                    continue
+                if line.startswith("["):
+                    line = line[1:].strip()
+                if line.endswith("]"):
+                    line = line[:-1].strip().rstrip(",").strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    print(f"Registry: skipping malformed line {line_number}: {exc}")
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                hex_id = str(record.get("icao24") or "").strip().upper()
+                if hex_id:
+                    registry[hex_id] = record
 
-        for record in records:
-            if not isinstance(record, dict):
-                continue
+                tc = str(record.get("typecode") or "").strip().upper()
+                if tc and not type_lookup.get(tc) and record.get("operator").strip() != "":
+                    type_lookup[tc] = record.get("operator").strip()
 
-            hex_id = str(record.get("icao24") or "").strip().lower()
-            if hex_id:
-                registry[hex_id] = record
-
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"WARNING: could not load aircraft registry {path}: {exc}")
+    except FileNotFoundError:
+        print(f"WARNING: aircraft registry not found: {path}")
+    except OSError as exc:
+        print(f"WARNING: could not read aircraft registry {path}: {exc}")
 
     print(f"Aircraft registry: loaded {len(registry):,} records from {path}")
-    return registry
+    print(f"type_lookup: {len(type_lookup):,} records")
+    return registry, type_lookup
+
 
 def enrich_aircraft_from_registry(a):
     """Fill missing ADS-B registration/type details using ICAO hex."""
-    hex_id = str(a.get("hex") or "").strip().lower()
+    hex_id = str(a.get("hex") or "").strip().upper()
     record = AIRCRAFT_REGISTRY.get(hex_id)
     if not record:
+        print("not found:", hex_id)
         return
 
     if not (a.get("r") or "").strip():
@@ -113,6 +135,9 @@ def enrich_aircraft_from_registry(a):
     # (e.g. 'CESSNA 182 Skylane'); its model field is often just '00'.
     if record.get("operator"):
         a["_registry_operator"] = record["operator"]
+    else: 
+        if a.get("t"):
+            a["_registry_operator"] = TYPECODE_LOOKUP[a.get("t")]
     if not a.get("t") and record.get("typecode"):
         a["t"] = record["typecode"]
 
@@ -652,6 +677,8 @@ def get_aircraft(provider):
         )
     )
 
+    print("found:", len(aircraft))
+
     return aircraft
 
 
@@ -747,158 +774,197 @@ def get_recent_military_sightings():
 # Aircraft display: 128x64 split into two 64x64 panels
 # --------------------------------------------------
 
-def draw_local_panel(aircraft, page, error=False):
-    """Show local aircraft; retain the last good data during feed outages."""
-    if error and aircraft:
-        # Keep showing the last successful response and make its age/status
-        # obvious rather than replacing useful aircraft data with an error.
-        draw_text(1, 7, RED, "STALE DATA")
-    else:
-        draw_text(1, 7, CYAN, "LOCAL 10NM")
-
-    if error and not aircraft:
-        draw_text(1, 27, RED, "API ERROR")
-        draw_text(1, 39, GREY, "RETRYING")
-        return
-
-    if not aircraft:
-        draw_text(1, 27, YELLOW, "NO AIRCRAFT")
-        draw_text(1, 39, GREY, "IN 10 NM")
-        return
-
-    a = aircraft[page % len(aircraft)]
-    color, _ = aircraft_style(a)
-
-    draw_text(1, 18, color, aircraft_identity(a)[:10])
-    draw_text(1, 25, CYAN, aircraft_name(a)[:10])
-    draw_text(1, 32, WHITE, altitude_text(a)[:10])
-
-    distance = _number(a.get("dst"))
-    distance_text = f"DST {distance:.1f}NM" if distance is not None else "DST ---"
-    draw_text(1, 40, YELLOW, distance_text[:10])
-
-    speed = _number(a.get("gs"))
-    speed_text = f"{int(speed)}KT" if speed is not None else "---KT"
-    motion_text = f"{speed_text} {bearing_text(a)}"
-    draw_text(1, 48, GREEN, motion_text[:10])
-
-    # Climb / descent rate
-    draw_text(
-        1, 56, ORANGE,
-        climb_text(a)
-    )
-
-def _short_altitude(altitude):
-    if altitude is None:
+def _vertical_rate(a):
+    """Return vertical speed in hundreds of feet/minute for compact display."""
+    rate = _number(a.get("baro_rate"))
+    if rate is None:
         return "---"
+    hundreds = int(round(rate / 100.0))
+    if hundreds > 0:
+        return f"+{min(hundreds, 99):02d}"
+    if hundreds < 0:
+        return f"-{min(abs(hundreds), 99):02d}"
+    return "  0"
 
+
+def _traffic_altitude(a):
+    altitude = a.get("alt_baro", a.get("alt_geom"))
+    if altitude is None or str(altitude).lower() == "ground":
+        return "---"
     try:
-        if str(altitude).lower() == "ground":
-            return "GND"
-        # Hundreds of feet keeps the value readable in the narrow panel.
         return f"{int(float(altitude)) // 100:03d}"
     except (TypeError, ValueError):
         return "---"
 
 
-def draw_military_panel(aircraft):
-    """Show current military aircraft followed by recent logged sightings."""
-    current_military = [
-        a for a in aircraft
-        if a.get("military")
-    ]
+def _traffic_model(a):
+    """Return the best available short aircraft model/type label."""
+    model = (a.get("_registry_operator") or "").strip()
+    if not model:
+        code = (a.get("t") or "").strip()
+        model = AIRCRAFT_TYPES.get(code, code or "TYPE UNKNOWN")
+    return model[:10]
 
-    draw_text(66, 7, RED, "MILITARY")
-    draw_text(114, 7, YELLOW, f"{len(current_military):02d}"[-2:])
 
-    entries = []
-    seen_hexes = set()
+def _traffic_distance(a):
+    distance = _number(a.get("dst"))
+    if distance is None:
+        return "---NM"
+    return f"{distance:.1f}NM"
 
-    # Current aircraft take priority and are already sorted by distance.
-    for a in current_military:
-        hex_id = (a.get("hex") or "").lower()
-        if hex_id:
-            seen_hexes.add(hex_id)
 
-        entries.append({
-            "identity": aircraft_identity(a),
-            "altitude": a.get("alt_baro", a.get("alt_geom")),
-            "current": True,
-        })
+def _traffic_speed(a):
+    speed = _number(a.get("gs"))
+    if speed is None:
+        return "GS ---"
+    return f"GS {int(speed)}KT"
 
-    # Fill remaining rows with recent military sightings from SQLite.
-    for sighting in get_recent_military_sightings():
-        hex_id = (sighting.get("hex") or "").lower()
-        if hex_id and hex_id in seen_hexes:
-            continue
 
-        if hex_id:
-            seen_hexes.add(hex_id)
+def _traffic_vertical_rate(a):
+    rate = _number(a.get("baro_rate"))
+    if rate is None:
+        return "V/S ---"
+    if rate > 100:
+        return f"UP {int(rate)}FPM"
+    if rate < -100:
+        return f"DN {abs(int(rate))}FPM"
+    return "LEVEL"
 
-        entries.append({
-            "identity": (
-                (sighting.get("callsign") or "").strip()
-                or sighting.get("registration")
-                or sighting.get("hex")
-                or "UNKNOWN"
-            ),
-            "altitude": sighting.get("altitude"),
-            "current": False,
-        })
 
-        if len(entries) >= 5:
-            break
-
-    if not entries:
-        draw_text(66, 27, GREY, "NO MIL")
-        draw_text(66, 38, GREY, "SIGHTINGS")
-        draw_text(66, 51, GREY, "LAST 24H")
+def draw_traffic_panel(x, title, aircraft, aircraft_index, total, page, pages):
+    """Use the full 64x64 panel for one aircraft with its flight details."""
+    if aircraft_index >= total:
+        draw_text(x + 1, 7, GREY, "NO 2ND AC")
+        draw_text(x + 1, 22, GREY, "MORE TRAFFIC")
+        draw_text(x + 1, 34, GREY, "ON NEXT PAGE")
         return
 
-    for index, entry in enumerate(entries[:5]):
-        y = 18 + index * 10
-        color = RED if entry["current"] else GREY
-        identity = str(entry["identity"])[:6].ljust(6)
-        altitude = _short_altitude(entry["altitude"])
-        # Ten characters fit within the 64-pixel panel using the 5x8 font.
-        draw_text(66, y, color, f"{identity} {altitude}")
+    a = aircraft[aircraft_index]
+    color, _ = aircraft_style(a)
+    distance = _traffic_distance(a)
+    panel_title = "MIL" if a.get("military") else ("OLD" if title.startswith("STALE") else "AIR")
+
+    # Each 64x64 panel is now a large-format aircraft card. The 5x8 font
+    # fits about ten characters across a panel.
+    header = f"{panel_title} {distance}"[:10]
+    draw_text(x + 1, 7, RED if a.get("military") or title.startswith("STALE") else CYAN,
+              header)
+    draw_text(x + 1, 18, color, aircraft_identity(a)[:10])
+    draw_text(x + 1, 28, WHITE, _traffic_model(a))
+
+    altitude = a.get("alt_baro", a.get("alt_geom"))
+    if altitude == "ground":
+        altitude_line = "ON GROUND"
+    else:
+        altitude_ft = _number(altitude)
+        altitude_line = f"FL {int(altitude_ft/100):}" if altitude_ft is not None else "ALT ---"
+    draw_text(x + 1, 38, YELLOW, altitude_line[:10])
+    draw_text(x + 1, 48, GREEN, _traffic_speed(a)[:10])
+    draw_text(x + 1, 58, ORANGE, _traffic_vertical_rate(a)[:10])
 
 
-def draw_screen(aircraft, page, error=False):
+
+def get_no_traffic_stats():
+    """Summarize locally observed aircraft from the preceding 24 hours."""
+    cutoff = (datetime.now() - timedelta(hours=24)).isoformat(timespec="seconds")
+    try:
+        row = db.execute(
+            """
+            SELECT COUNT(DISTINCT hex),
+                   COUNT(DISTINCT CASE WHEN military = 1 THEN hex END),
+                   MAX(timestamp)
+            FROM api_observations
+            WHERE timestamp >= ?
+              AND hex IS NOT NULL
+              AND (source LIKE 'point:%' OR source LIKE 'mil:%')
+              AND (distance_nm IS NULL OR distance_nm <= ?)
+            """,
+            (cutoff, RADIUS_NM),
+        ).fetchone()
+        return {
+            "total": row[0] or 0,
+            "military": row[1] or 0,
+            "last_seen": row[2],
+        }
+    except sqlite3.Error as e:
+        print(f"No-traffic statistics query failed: {e}")
+        return {"total": 0, "military": 0, "last_seen": None}
+
+
+def draw_no_traffic_stats(error=False, provider_name=""):
+    """Use both panels for useful observation statistics when traffic is empty."""
+    stats = get_no_traffic_stats()
+    status = "API ERROR" if error else "FEED OK"
+    draw_text(1, 7, RED if error else CYAN, "FEED ERROR" if error else "NO AIRCRAFT")
+    draw_text(1, 19, YELLOW, f"CHECKING {RADIUS_NM}" if error else f"IN {RADIUS_NM} NM")
+    draw_text(1, 32, WHITE, f"TOTAL {stats['total']}")
+    draw_text(1, 44, RED, f"MIL {stats['military']}")
+    draw_text(66, 7, CYAN, "OBSERVATIONS")
+    draw_text(66, 19, YELLOW, status)
+    last_seen = stats["last_seen"]
+    if last_seen:
+        try:
+            last_time = datetime.fromisoformat(last_seen).strftime("%H:%M")
+        except ValueError:
+            last_time = "UNKNOWN"
+    else:
+        last_time = "NONE"
+    draw_text(66, 32, WHITE, "LAST SEEN")
+    draw_text(66, 44, GREEN, last_time)
+    draw_text(66, 56, GREY, f"SRC {provider_name[:8]}")
+
+
+def draw_screen(aircraft, page, error=False, provider_name=""):
+    # SwapOnVSync returns the back buffer for the next frame. Keep it.
+    global canvas
     canvas.Clear()
 
     # Subtle divider between the two physical 64x64 panels.
     for y in range(64):
         canvas.SetPixel(63, y, 55, 55, 55)
 
-    draw_local_panel(aircraft, page, error)
-    draw_military_panel(aircraft)
-    # Visible provider attribution (adsb.fi requests its name and homepage link).
-    draw_text(66, 63, GREY, "ADSB.FI / LOL")
+    if not aircraft:
+        draw_no_traffic_stats(error, provider_name)
+    else:
+        # Show two aircraft at once, one large-format card per 64x64 panel.
+        # Rotate through further aircraft in pairs.
+        pages = max(1, (len(aircraft) + 1) // 2)
+        page = page % pages
+        start = page * 2
+        panel_title = "STALE" if error else "TRAFFIC"
+        draw_traffic_panel(0, panel_title, aircraft, start,
+                           len(aircraft), page, pages)
+        draw_traffic_panel(64, panel_title, aircraft, start + 1,
+                           len(aircraft), page, pages)
 
-    return matrix.SwapOnVSync(canvas)
+    canvas = matrix.SwapOnVSync(canvas)
+    return canvas
 
 
 # --------------------------------------------------
 # Main loop
 # --------------------------------------------------
 
+
 def main():
 
     aircraft = []
 
     page = 0
-    last_refresh = 0
-    last_page = 0
+    last_page = time.monotonic()
 
     retry_delay = REFRESH_SECONDS
     next_refresh = 0
     provider_index = 0
 
     api_error = False
+    current_provider_name = ""
 
-    global AIRCRAFT_REGISTRY
-    AIRCRAFT_REGISTRY = load_aircraft_registry()
+    # True when the current aircraft list has completed its rotation.
+    rotation_complete = False
+
+    global AIRCRAFT_REGISTRY, TYPECODE_LOOKUP
+    AIRCRAFT_REGISTRY, TYPECODE_LOOKUP = load_aircraft_registry()
 
     print("Aircraft display starting")
     print("Coverage:", RADIUS_NM, "NM")
@@ -917,18 +983,25 @@ def main():
 
         now = time.monotonic()
 
+        # Fetch only at startup, after a complete rotation,
+        # or when retrying a failed request.
         if now >= next_refresh:
 
             provider = API_PROVIDERS[provider_index % len(API_PROVIDERS)]
             provider_index += 1
+            current_provider_name = provider["name"].upper()
 
             try:
                 print(time.strftime("%H:%M:%S"), "Polling", provider["name"])
-                aircraft = get_aircraft(provider)
+                new_aircraft = get_aircraft(provider)
+
+                # Replace the displayed list only after a successful fetch.
+                aircraft = new_aircraft
 
                 api_error = False
                 page = 0
                 last_page = time.monotonic()
+                rotation_complete = False
 
                 log_sightings(aircraft)
 
@@ -937,22 +1010,24 @@ def main():
                     if a.get("military")
                 )
 
-#        print(
-#            time.strftime("%H:%M:%S"),
-#            "Aircraft:", len(aircraft),
-#            "Military:", mil_count
-#        )
+                print(
+                    time.strftime("%H:%M:%S"),
+                    "Aircraft:", len(aircraft),
+                    "Military:", mil_count
+                )
 
-               # Success: reset backoff
+                # Reset retry backoff.
                 retry_delay = REFRESH_SECONDS
-                next_refresh = time.monotonic() + REFRESH_SECONDS
+
+                # Wait until the entire list has been displayed.
+                next_refresh = float("inf")
 
             except Exception as e:
 
                 api_error = True
                 traceback.print_exc()
 
-                # Respect Retry-After if supplied
+                # Respect Retry-After if supplied.
                 response = getattr(e, "response", None)
                 retry_after = None
 
@@ -970,7 +1045,7 @@ def main():
                     time.strftime("%H:%M:%S"),
                     "API error:", e,
                     "- retrying in", wait, "seconds"
-                 )
+                )
 
                 next_refresh = time.monotonic() + wait
 
@@ -979,25 +1054,27 @@ def main():
                     MAX_RETRY_SECONDS
                 )
 
-        last_refresh = now
+        # Advance to the next pair every four seconds.
+        pages = max(1, (len(aircraft) + 1) // 2)
 
-        if now - last_page >= PAGE_SECONDS:
+        if not rotation_complete and now - last_page >= 4:
 
-            page += 1
-            last_page = now
-
-        pages = max(1, len(aircraft))
-
-        page %= pages
+            if page < pages - 1:
+                page += 1
+                last_page = now
+            else:
+                # The final pair has now been displayed for four seconds.
+                rotation_complete = True
+                next_refresh = now
 
         draw_screen(
             aircraft,
             page,
-            api_error
+            api_error,
+            current_provider_name
         )
 
         time.sleep(0.5)
-
 
 # --------------------------------------------------
 # Startup
